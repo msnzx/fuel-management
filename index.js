@@ -26,6 +26,9 @@ usersDB.ensureIndex({ fieldName: 'username', unique: true }, err => {
 
 const fuelDB  = new Datastore({ filename: path.join(dbDir, 'fuel_logs.db'), autoload: true });
 
+// --- MVP: QA Results DB ---
+const qaResultsDB = new Datastore({ filename: path.join(dbDir, 'qa_results.db'), autoload: true });
+
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 app.use(session({ secret: 'mysecret', resave: false, saveUninitialized: false }));
@@ -124,44 +127,80 @@ app.put('/api/fuel-logs/:id', ensureAuth, (req, res) => {
       pricePerUnit: parseFloat(pricePerUnit),
       mileage: parseFloat(mileage),
       datetime
-    }}, 
-    {}, 
-    (err, numReplaced) => {
-      if (err) return res.status(500).send('Update error');
-      if (numReplaced === 0) return res.status(404).send('Log not found or not authorized');
-      res.json({ success: true });
-    }
+    } },
+    {},
+    (err, num) => err ? res.status(500).send('Update error') : res.json({ updated: num })
   );
 });
 
 // Delete a fuel log
 app.delete('/api/fuel-logs/:id', ensureAuth, (req, res) => {
-  fuelDB.remove(
-    { _id: req.params.id, username: req.session.user }, 
-    {}, 
-    (err, numRemoved) => {
-      if (err) return res.status(500).send('Delete error');
-      if (numRemoved === 0) return res.status(404).send('Log not found or not authorized');
-      res.json({ success: true });
-    }
+  fuelDB.remove({ _id: req.params.id, username: req.session.user }, {}, (err, num) =>
+    err ? res.status(500).send('Delete error') : res.json({ deleted: num })
   );
 });
 
-// 9) Stats endpoint
-app.get('/api/stats', ensureAuth, (req, res) => {
-  fuelDB.find({ username: req.session.user }).sort({ datetime: 1 }).exec((err, logs) => {
-    if (err) return res.status(500).send('DB error');
-    if (logs.length < 2) return res.json({ efficiency: 0, costPerMile: 0 });
-
-    const dist = logs[logs.length-1].mileage - logs[0].mileage;
-    const totalFuel = logs.reduce((s, l) => s + l.amount, 0);
-    const totalCost = logs.reduce((s, l) => s + l.amount * l.pricePerUnit, 0);
-
-    res.json({
-      efficiency: (dist/totalFuel).toFixed(2),
-      costPerMile: (totalCost/dist).toFixed(2)
-    });
+// --- MVP: QA Pipeline Integration ---
+// API endpoint for QA pipeline to POST results (e.g., from GitHub Actions)
+// Example payload: { pipeline: 'github-actions', runId: '123', status: 'failed', tests: [{name, status, reason}], metadata: {...} }
+app.post('/api/qa-results', (req, res) => {
+  const { pipeline, runId, status, tests, metadata } = req.body;
+  if (!pipeline || !runId || !status) {
+    return res.status(400).json({ error: 'Missing required fields' });
+  }
+  const qaDoc = {
+    pipeline,
+    runId,
+    status,
+    tests: Array.isArray(tests) ? tests : [],
+    metadata: metadata || {},
+    receivedAt: new Date().toISOString()
+  };
+  qaResultsDB.insert(qaDoc, (err, doc) => {
+    if (err) {
+      console.error('QA result insert error:', err);
+      return res.status(500).json({ error: 'DB error' });
+    }
+    // Log integration usage
+    console.log(`[QA-INTEGRATION] Received QA result from ${pipeline} run ${runId} (status: ${status})`);
+    res.json({ ok: true });
   });
 });
 
-app.listen(3000, () => console.log('Listening on http://localhost:3000'));
+// API for PMs to get actionable insights from latest QA run
+app.get('/api/qa-insights', ensureAuth, (req, res) => {
+  // For MVP: get latest QA run, map to simple suggestions
+  qaResultsDB.find({}).sort({ receivedAt: -1 }).limit(1).exec((err, docs) => {
+    if (err || !docs.length) return res.json({ insights: [], explanation: 'No QA data available.' });
+    const qa = docs[0];
+    let insights = [];
+    let explanation = '';
+    if (qa.status === 'failed') {
+      const failedTests = (qa.tests || []).filter(t => t.status === 'failed');
+      if (failedTests.length) {
+        insights.push('Investigate failed tests: ' + failedTests.map(t => t.name).join(', '));
+        explanation = `The latest QA pipeline (${qa.pipeline}) run failed. ${failedTests.length} test(s) failed.`;
+      } else {
+        insights.push('Pipeline failed, but no individual test failures reported.');
+        explanation = `The QA pipeline failed without specific test failures.`;
+      }
+    } else if (qa.status === 'passed') {
+      insights.push('All QA checks passed. Ready for next decision point.');
+      explanation = `The latest QA pipeline (${qa.pipeline}) run passed.`;
+    } else {
+      insights.push('QA pipeline status: ' + qa.status);
+      explanation = `The latest QA pipeline (${qa.pipeline}) run has status: ${qa.status}.`;
+    }
+    // Log surfaced recommendation
+    console.log(`[QA-INSIGHT] PM viewed insights for QA run ${qa.runId}`);
+    res.json({ insights, explanation, qa });
+  });
+});
+
+// --- END MVP QA Integration ---
+
+// Start server
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log('Server running on http://localhost:' + PORT);
+});
