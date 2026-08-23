@@ -12,9 +12,9 @@ util.isRegExp = util.types.isRegExp;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 
-// ensure ./db folder exists
-const dbDir = path.join(__dirname, 'db');
-if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir);
+// Vercel only allows writes in /tmp. A hosted database is still needed for durable production data.
+const dbDir = process.env.VERCEL ? path.join('/tmp', 'fuel-management-db') : path.join(__dirname, 'db');
+if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
 
 // load NeDB files
 const usersDB = new Datastore({ filename: path.join(dbDir, 'users.db'), autoload: true });
@@ -28,7 +28,13 @@ const fuelDB  = new Datastore({ filename: path.join(dbDir, 'fuel_logs.db'), auto
 
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
-app.use(session({ secret: 'mysecret', resave: false, saveUninitialized: false }));
+app.set('trust proxy', 1);
+app.use(session({
+  secret: process.env.SESSION_SECRET || 'development-only-secret',
+  resave: false,
+  saveUninitialized: false,
+  cookie: { secure: process.env.NODE_ENV === 'production' }
+}));
 app.use(express.static(path.join(__dirname, 'public')));
 
 function ensureAuth(req, res, next) {
@@ -164,4 +170,8 @@ app.get('/api/stats', ensureAuth, (req, res) => {
   });
 });
 
-app.listen(3000, () => console.log('Listening on http://localhost:3000'));
+if (!process.env.VERCEL) {
+  app.listen(3000, () => console.log('Listening on http://localhost:3000'));
+}
+
+export default app;
